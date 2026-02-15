@@ -2,9 +2,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { InDesignDocument, ParagraphStyle } from "../types/indesign.js";
-
-// Mock data integration would happen here or via bridge
-// For now, we stub the responses to satisfy the interface
+import { runInDesignScript } from "../bridge/runner.js";
+import { LockManager } from "../bridge/lock_manager.js";
+import { Guardrails } from "./guardrails.js";
 
 export class InDesignServer {
     private server: McpServer;
@@ -18,7 +18,52 @@ export class InDesignServer {
         this.registerTools();
     }
 
-    private registerTools() {
+    // Use arrow function to bind 'this' correctly
+    private safeExecute = async (command: string, payload: any, needsLock: boolean = true) => {
+        const locks = LockManager.getInstance();
+        const docId = "active-doc"; // In a real multi-doc scenario, we'd parse this from payload
+
+        // 1. Guardrails
+        const safety = Guardrails.validateRequest(command, payload);
+        if (!safety.safe) {
+            return {
+                content: [{ type: "text" as const, text: `Safety Violation: ${safety.reason}` }],
+                isError: true,
+            };
+        }
+
+        // 2. Locks
+        if (needsLock) {
+            if (!locks.acquireLock(docId)) {
+                return {
+                    content: [{ type: "text" as const, text: `Error: Document is currently busy/locked.` }],
+                    isError: true,
+                };
+            }
+        }
+
+        try {
+            const result = await runInDesignScript(command, payload);
+            return {
+                content: [{
+                    type: "text" as const,
+                    text: JSON.stringify(result, null, 2)
+                }],
+            };
+        } catch (error: any) {
+            return {
+                content: [{ type: "text" as const, text: `Error: ${error.message}` }],
+                isError: true,
+            };
+        } finally {
+            if (needsLock) {
+                locks.releaseLock(docId);
+            }
+        }
+    }
+
+    // Use arrow function to bind 'this' correctly
+    private registerTools = () => {
         // 1. get_document_structure
         this.server.tool(
             "get_document_structure",
@@ -26,13 +71,8 @@ export class InDesignServer {
                 pageRange: z.string().optional().describe("Range of pages to retrieve (e.g., '1-5', '1,3,5')"),
             },
             async ({ pageRange }) => {
-                // TODO: Call InDesign bridge
-                return {
-                    content: [{
-                        type: "text",
-                        text: JSON.stringify({ message: "Mock document structure", pageRange }, null, 2)
-                    }],
-                };
+                // Read-only, no lock needed usually, but good to check if busy
+                return this.safeExecute("get_document_structure", { pageRange }, false);
             }
         );
 
@@ -54,12 +94,7 @@ export class InDesignServer {
                 }).describe("Style properties to update"),
             },
             async ({ styleName, updates }) => {
-                return {
-                    content: [{
-                        type: "text",
-                        text: JSON.stringify({ status: "success", updatedStyle: styleName, updates }, null, 2)
-                    }],
-                };
+                return this.safeExecute("update_paragraph_style", { styleName, updates });
             }
         );
 
@@ -72,12 +107,7 @@ export class InDesignServer {
                 baseOn: z.string().optional().describe("Name of existing master to base on"),
             },
             async ({ name, prefix, baseOn }) => {
-                return {
-                    content: [{
-                        type: "text",
-                        text: JSON.stringify({ id: "master-new", name, prefix, baseOn }, null, 2)
-                    }],
-                };
+                return this.safeExecute("create_master_page", { name, prefix, baseOn });
             }
         );
 
@@ -90,15 +120,7 @@ export class InDesignServer {
                 targetFontMap: z.record(z.string(), z.string()).describe("Map of style names to scale steps"),
             },
             async ({ baseSize, scaleRatio, targetFontMap }) => {
-                return {
-                    content: [{
-                        type: "text",
-                        text: JSON.stringify({
-                            updatedStyles: Object.keys(targetFontMap).length,
-                            summary: `Refactored typography with base ${baseSize}pt and ratio ${scaleRatio}`
-                        }, null, 2)
-                    }],
-                };
+                return this.safeExecute("refactor_typography_scale", { baseSize, scaleRatio, targetFontMap });
             }
         );
 
@@ -110,16 +132,7 @@ export class InDesignServer {
                 strategy: z.enum(['expand_frame', 'auto_leading', 'new_page']).describe("Strategy to resolve overset"),
             },
             async ({ targetFrameId, strategy }) => {
-                return {
-                    content: [{
-                        type: "text",
-                        text: JSON.stringify({
-                            fixedCount: 1,
-                            remainingOversets: 0,
-                            strategy
-                        }, null, 2)
-                    }],
-                };
+                return this.safeExecute("fix_overset_text", { targetFrameId, strategy });
             }
         );
 
@@ -131,21 +144,13 @@ export class InDesignServer {
                 bleedCheck: z.boolean().default(true).describe("Check for bleed issues"),
             },
             async ({ dpiThreshold, bleedCheck }) => {
-                return {
-                    content: [{
-                        type: "text",
-                        text: JSON.stringify({
-                            ready: true,
-                            issues: [],
-                            checked: { dpiThreshold, bleedCheck }
-                        }, null, 2)
-                    }],
-                };
+                // Read-only
+                return this.safeExecute("analyze_print_readiness", { dpiThreshold, bleedCheck }, false);
             }
         );
     }
 
-    public async start() {
+    public start = async () => {
         const transport = new StdioServerTransport();
         await this.server.connect(transport);
         console.error("InDesign MCP Server running on stdio");
